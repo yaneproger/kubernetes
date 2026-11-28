@@ -1,0 +1,1680 @@
+
+
+
+
+
+
+# How to Deploy & Manage This File
+
+# 1. Create everything at once:bash
+# kubectl apply -f nginx-proxy-stack.yaml
+# Use code with caution.
+# 2. Verify all 4 resources were created:bash
+# kubectl get configmap,pvc,svc,deploy,pods
+# Use code with caution.
+# 3. Delete everything at once (when needed):bash
+# kubectl delete -f nginx-proxy-stack.yaml
+
+
+
+
+
+
+# Two Important Rules When Using HPA with a Deployment:
+
+# 1. Remove replicas: 3 from the Deployment:
+# Once an HPA manages scaling, keeping a hardcoded replicas: 3 
+# inside your Deployment can cause kubectl apply to accidentally reset your scaled Pods back down to 3
+# during future updates. Instead, minReplicas: 3 in the HPA becomes your baseline.
+# 2. resources.requests.cpu is mandatory:
+# The HPA calculates CPU percentage based on the container's requested CPU (250m).
+# Without requests.cpu, the HPA will fail with <unknown> metrics.
+
+# ! Your cluster needs metrics-server installed for HPA to read CPU/memory usage
+
+
+
+
+# Create the TLS Secret
+
+# Never hardcode private keys directly
+# inside a Git-tracked YAML file. Instead, 
+# generate the Secret directly from your certificate files (tls.crt and tls.key) using kubectl:
+
+# kubectl create secret tls nginx-tls-secret \
+#   --cert=path/to/tls.crt \
+#   --key=path/to/tls.key
+
+# (In production clusters, cert-manager automates this 
+# by generating and renewing nginx-tls-secret automatically via Let's Encrypt).
+
+
+
+
+# Prerequisite:
+# Install cert-manager and Reloader(Stakater Reloader) in your cluster first, 
+# and create the keystore password Secret with:
+# kubectl create secret generic tomcat-keystore-password --from-literal=password='ChangeMeToAStrongPassword!'
+
+#  Stakater Reloader Install Commands
+
+# • Option A: Direct kubectl Install (Fastest, No Helm Required)bash
+# kubectl apply -f https://raw.githubusercontent.com/stakater/Reloader/master/deployments/kubernetes/reloader.yaml
+# Use code with caution.
+# • Option B: Helm Install (Recommended for Production Customization)bash
+# helm repo add stakater https://stakater.github.io/stakater-charts
+# helm repo update
+# helm install reloader stakater/reloader --namespace kube-system
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# How to Test & Verify Everything Once Applied
+
+# After running kubectl apply -f nginx-proxy-stack.yaml, run these checks in order to confirm every layer works:
+
+
+
+
+
+#  Test HTTPS & Certificate Handshake
+
+# Grab your Service's external IP (kubectl get svc nginx-proxy-service)
+# and test both the HTTP redirect and the TLS certificate:
+# 
+# # Test HTTP -> HTTPS redirect
+# curl -I http://<EXTERNAL-IP>
+
+# # Test HTTPS connection & inspect certificate details (-k allows self-signed certs during testing)
+# curl -vk https://<EXTERNAL-IP>
+
+
+
+
+
+
+
+
+
+
+
+#  Test Auto-Scaling (HPA) Under Load
+
+# Spin up a temporary load-generator Pod inside the
+# cluster to spike CPU and watch HPA scale your replicas from 3 up toward 12:
+# 
+# # Terminal 1: Watch HPA and Pods scale in real time
+# kubectl get hpa,pods -w
+
+# # Terminal 2: Generate traffic against your Service
+# kubectl run load-test --rm -it --image=busybox -- /bin/sh -c "while true; do wget -q -O- http://nginx-proxy-service; done"
+
+
+
+
+
+
+
+#  Test All Resources Are Healthy
+
+
+# kubectl get secret,configmap,pvc,svc,deploy,hpa,pdb,pods -l app=web
+
+# • PVC: STATUS must be Bound (if Pending, your storageClassName doesn't support ReadWriteMany).
+# • Pods: All 3 replicas should show 1/1 Running and be spread across different nodes (-o wide).
+# • PDB: ALLOWED DISRUPTIONS should show 1.
+
+
+
+
+
+#  Verify Mounted Files Inside a Pod
+
+# Confirm that your ConfigMap, Secret, and shared PVC mounted cleanly into Nginx:
+
+# kubectl exec -it deploy/nginx-proxy-cluster -- ls -la /etc/nginx/conf.d /etc/nginx/ssl /usr/share/nginx/html
+# 
+# You should see default.conf, tls.crt, and tls.key inside their respective folders.
+
+
+
+
+
+
+
+
+
+
+#  Security Hardening (securityContext & Non-Root Image)
+
+# By default, standard nginx:1.27 runs its master process as root
+# inside the container. In production, use the 
+# official unprivileged image (nginxinc/nginx-unprivileged) 
+# or lock down the container's securityContext so a compromised container cannot escalate privileges:
+#
+# • Drop unnecessary Linux capabilities (drop: ["ALL"]) 
+# and prevent privilege escalation (allowPrivilegeEscalation: false).
+# • Switch to nginxinc/nginx-unprivileged:1.27 
+# (which listens on 8080/8443 as user 101, avoiding root completely—
+# just update your targetPort in the Service to match)
+
+
+
+
+
+
+
+# Prevent DNS Caching Outages in Nginx (resolver)
+
+# This is one of the most common Nginx bugs in Kubernetes: 
+# when Nginx starts up, it resolves http://backend-app-service:8080 once
+# and caches its IP forever. If your backend Service IP ever changes or scales in certain setups, 
+# Nginx will keep sending traffic to the dead IP and return 502 Bad Gateway errors.
+# • The Fix: 
+# Point Nginx to Kubernetes' internal DNS (kube-dns.kube-system.svc.cluster.local)
+# with a short valid=10s TTL and use a variable in proxy_pass:
+
+# resolver kube-dns.kube-system.svc.cluster.local valid=10s;
+# set $backend "http://backend-app-service:8080";
+# proxy_pass $backend;
+
+
+
+
+
+# Preserve Real Client IP Addresses (externalTrafficPolicy: Local)
+
+# By default, a LoadBalancer Service routes traffic through Kubernetes' internal network (kube-proxy),
+# which replaces the user's real IP address with a worker node's internal IP.
+# Your Nginx logs and backend app will only see internal cluster IPs instead of real visitors.
+# • The Fix: Add externalTrafficPolicy: Local to your Service spec:yaml
+# spec:
+#   type: LoadBalancer
+#   externalTrafficPolicy: Local     # Preserves real visitor IPs in $remote_addr
+
+# ( It also eliminates an extra network hop between nodes, reducing latency.)
+
+
+
+
+
+
+
+
+
+
+
+# Pin Immutable Image Tags (Avoid :latest)
+
+# Never deploy image: nginx:latest 
+# or floating tags in production—different nodes might
+# pull different versions when scaling up during a traffic spike.
+# • The Fix: Pin an exact version tag (like nginx:1.27.3-alpine) 
+# or even a SHA256 image digest so all 3–12 replicas run identical software.
+
+
+
+
+
+
+
+
+
+
+
+# Network Policies (Zero-Trust Firewall)
+
+# By default in Kubernetes, every Pod can talk to every other Pod across the entire cluster.
+# • The Fix: Create a NetworkPolicy for app: web that strictly allows:
+# 	• Ingress (Incoming): Only ports 80 and 443 from the LoadBalancer/internet
+#   (and port 8081 from the kubelet for health probes).
+# 	• Egress (Outgoing): Only port 53 (UDP/TCP for DNS)
+#   and port 8080 to your backend-app-service Pods.
+
+
+
+
+
+
+
+# Quick Reminder on Updating ConfigMap Changes
+
+# When you edit a ConfigMap that is mounted as a volume 
+# and run 
+# kubectl apply -f nginx-proxy-stack.yaml, 
+# Kubernetes updates the file inside the running Pods within ~60 seconds,
+# but Nginx does not automatically reload its configuration until triggered. 
+
+# To apply ConfigMap changes immediately without downtime, run:
+
+# kubectl rollout restart deployment/nginx-proxy-cluster
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Troubleshooting Guide When Verification Steps Fail
+
+# When a certificate, volume, or TLS handshake fails, debug in this exact order:
+
+
+
+# 1. cert-manager Certificate Stuck in READY: False
+
+# Run these three commands to trace the exact pipeline (Certificate -> CertificateRequest -> Order -> Challenge):
+# bash
+# kubectl get certificate,certificaterequest,order,challenge
+# kubectl describe certificate nginx-public-cert
+# kubectl logs -n cert-manager deploy/cert-manager
+# Use code with caution.
+# • Common Cause (http01 failure): 
+# Port 80 isn't reachable from the internet yet, or your DNS A-record isn't pointing to your LoadBalancer IP.
+# • Common Cause (dns01 wildcard failure): Invalid cloud DNS API token in the solver Secret.
+
+
+
+# 2. Pods Stuck in ContainerCreating
+
+# Run kubectl describe pod <pod-name> and check Events::
+# • MountVolume.SetUp failed for volume "tls-certs-volume" : 
+#   secret "nginx-tls-secret" not found: 
+#   cert-manager hasn't finished issuing the certificate yet. 
+#   As soon as Certificate hits READY: True, the Pod automatically finishes starting.
+# • persistentvolumeclaim "nginx-shared-pvc" not found or Pending: 
+#   Check kubectl get sc (StorageClasses) and verify your storageClassName exists and supports ReadWriteMany.
+
+
+
+# 3. 502 Bad Gateway When Visiting Your Site
+
+# Check Nginx's live error logs:
+# bash
+# kubectl logs deploy/nginx-proxy-cluster
+# Use code with caution.
+# • upstream SSL certificate verify error: (20:unable to get local issuer certificate):
+#   Nginx doesn't trust Tomcat's CA. Verify /etc/nginx/internal-ca/ca.crt matches the CA that signed Tomcat's certificate.
+# • upstream SSL certificate verify error:
+#   (10:certificate has expired) or (62:Hostname mismatch): proxy_ssl_name in Nginx doesn't match any dnsNames listed in Tomcat's Certificate.
+# • connect() failed (111: Connection refused): 
+#   Tomcat isn't listening on port 8443, or its Service targetPort doesn't match Tomcat's connector port.
+
+
+
+# 4. ERR_TOO_MANY_REDIRECTS in Browser
+
+# • Tomcat is still seeing HTTP instead of HTTPS or ignoring X-Forwarded-Proto. 
+#   Confirm Tomcat is either listening on HTTPS (8443) or has RemoteIpValve (protocolHeader="X-Forwarded-Proto") configured in server.xml.
+
+# 5. HPA Shows <unknown>/70% for CPU
+
+# • Your cluster is missing metrics-server (kubectl top pods will also fail), or resources.requests.cpu was omitted from the Nginx container spec.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Production Readiness Checklist summarizing every layer of your Kubernetes Nginx reverse proxy stack and Tomcat backend integration.
+
+# 1. Storage & Configuration (ConfigMap, PVC, Secret)
+
+# • Shared Storage (ReadWriteMany): 
+#   Verify your PersistentVolumeClaim (nginx-shared-pvc) is Bound using a StorageClass that supports multi-node mounting (NFS, EFS, CephFS, etc.).
+# • TLS Certificate Secret: Create nginx-tls-secret (type: kubernetes.io/tls) before applying the stack, or automate renewals with cert-manager.
+# • Mount Secrets Read-Only: Always set readOnly: true on /etc/nginx/ssl.
+# • Prevent Stale DNS (502 Errors): Use Kubernetes DNS (resolver kube-dns.kube-system.svc.cluster.local valid=10s;) with a variable proxy_pass in Nginx.
+
+# 2. Networking & Real Client IPs (Service + Nginx + Tomcat)
+
+# • Preserve Visitor IPs: Set externalTrafficPolicy: Local on your LoadBalancer Service so Nginx receives the user's real IP instead of a node IP.
+# • Forward Proxy Headers in Nginx: Pass Host, X-Real-IP, X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Port to your backend.
+# • Prevent Tomcat Redirect Loops:
+#   Configure RemoteIpValve in Tomcat's server.xml 
+#   (or server.forward-headers-strategy=native in Spring Boot) trusting internal cluster CIDRs (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).
+
+# 3. High Availability & Scaling (Deployment, HPA, PDB)
+
+# • Omit Hardcoded replicas in Deployment: Let HorizontalPodAutoscaler (minReplicas: 3, maxReplicas: 12) manage replica count without conflicts.
+# • Define CPU & Memory Requests: Always set resources.requests.cpu so HPA can calculate utilization percentages (requires metrics-server installed in the cluster).
+# • Zero-Downtime Updates: Keep RollingUpdate with maxUnavailable: 0 and maxSurge: 1.
+# • Spread Across Nodes: Use podAntiAffinity so replicas run on separate worker nodes.
+# • Protect Against Node Maintenance: Keep PodDisruptionBudget (maxUnavailable: 1) active so cluster upgrades drain at most one Pod at a time.
+
+# 4. Health Checks & Graceful Shutdown
+
+# • Private Health Port (8081): 
+#   Serve /healthz on an internal port (8081) not exposed by the LoadBalancer, keeping port 80 100% dedicated to HTTP -> HTTPS 301 redirects.
+# • Graceful Connection Draining: Use a lifecycle.preStop hook (nginx -s quit; sleep 5) so active user requests finish before Pod termination.
+
+# 5. Security Hardening
+
+# • Pin Exact Image Versions: Avoid :latest tags (use nginx:1.27 or an unprivileged non-root image).
+# • Lock Down securityContext: Set allowPrivilegeEscalation: false and drop unnecessary Linux capabilities.
+# • Restrict Pod Traffic (NetworkPolicy): Allow ingress only on ports 80, 443, and 8081 (probes), and egress only to DNS (53) and your Tomcat backend (8080).
+
+# 6. Day-2 Operations & Verification Commands
+
+# • Deploy Stack: kubectl apply -f nginx-proxy-stack.yaml
+# • Verify Health & Spread: kubectl get secret,configmap,pvc,svc,deploy,hpa,pdb,pods -o wide
+# • Reload ConfigMap Changes: kubectl rollout restart deployment/nginx-proxy-cluster
+# • Test HTTPS & Redirects: curl -I http://<EXTERNAL-IP> and curl -vk https://<EXTERNAL-IP>
+
+
+
+# • Production URL: https://acme-v02.api.letsencrypt.org/directory 
+#   (issues browser-trusted certificates, subject to strict rate limits)
+# • Staging URL: https://acme-staging-v02.api.letsencrypt.org/directory
+#   (issues untrusted test certificates, ideal for verifying your setup without hitting rate limits)
+
+
+
+
+
+
+# Full End-to-End Deployment Script (deploy-stack.sh)
+
+
+
+
+
+
+
+
+
+#  to run this :  bash -n deploy-stack.sh && chmod +x deploy-stack.sh && ./deploy-stack.sh
+
+
+
+
+
+
+#!/usr/bin/env bash
+set -euo pipefail
+
+
+
+# ==========================================
+# AUTO-DETECT RWX STORAGECLASS
+# ==========================================
+echo "Detecting StorageClass for shared PVC..."
+RWX_SC=$(kubectl get sc -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.provisioner}{"\n"}{end}' \
+  | grep -Ei 'nfs|efs|cephfs|azurefile|gluster|longhorn|vsphere|netapp|portworx|rook' \
+  | awk '{print $1}' | head -n 1 || true)
+
+if [ -z "$RWX_SC" ]; then
+  # Fallback to the cluster's default StorageClass if no known RWX provisioner is found
+  RWX_SC=$(kubectl get sc -o jsonpath='{.items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")].metadata.name}' | awk '{print $1}' || true)
+fi
+
+if [ -z "$RWX_SC" ]; then
+  echo "ERROR: No StorageClass found in cluster! Run 'kubectl get sc' to check available storage."
+  exit 1
+fi
+
+echo "Using StorageClass: $RWX_SC"
+
+
+
+
+
+# ==========================================
+# STEP 1: INSTALL STAKATER RELOADER
+# ==========================================
+
+
+
+kubectl apply -f https://raw.githubusercontent.com/stakater/Reloader/master/deployments/kubernetes/reloader.yaml
+
+
+# ==========================================
+# STEP 2: TOMCAT KEYSTORE PASSWORD SECRET
+# ==========================================
+kubectl create secret generic tomcat-keystore-password \
+  --from-literal=password='ChangeMeToAStrongPassword!' \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+
+
+
+
+
+
+
+# ==========================================
+# STEP 3: LOADBALANCER & CERT-MANAGER OBJECTS
+# ==========================================
+
+
+
+kubectl apply -f - << 'EOF'
+
+
+# ==========================================
+# NGINX LOADBALANCER SERVICE
+# ==========================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx-proxy-service
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app: web
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+    - name: https
+      port: 443
+      targetPort: 443
+
+---
+# ==========================================
+# PUBLIC ISSUER (LET'S ENCRYPT)
+# ==========================================
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: letsencrypt-prod
+spec:
+  acme:
+    server: https://acme-staging-v02.api.letsencrypt.org/directory
+    email: admin@yourdomain.com
+    privateKeySecretRef:
+      name: letsencrypt-prod-account-key
+    solvers:
+      - http01:
+          ingress:
+            class: nginx
+
+
+---
+
+
+# • Production URL: https://acme-v02.api.letsencrypt.org/directory 
+#   (issues browser-trusted certificates, subject to strict rate limits)
+# • Staging URL: https://acme-staging-v02.api.letsencrypt.org/directory
+#   (issues untrusted test certificates, ideal for verifying your setup without hitting rate limits)
+
+
+
+
+
+
+
+
+
+
+---
+# ==========================================
+# PUBLIC CERTIFICATE (NGINX)
+# ==========================================
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: nginx-public-cert
+spec:
+  secretName: nginx-tls-secret
+  issuerRef:
+    name: letsencrypt-prod
+    kind: ClusterIssuer
+  dnsNames:
+    - yourdomain.com
+    - ://yourdomain.com
+
+---
+# ==========================================
+# INTERNAL ROOT CA (NGINX <-> TOMCAT)
+# ==========================================
+
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: selfsigned-bootstrap
+spec:
+  selfSigned: {}
+
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: internal-root-ca
+spec:
+  isCA: true
+  commonName: internal-cluster-ca
+  secretName: internal-ca-secret
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: selfsigned-bootstrap
+    kind: Issuer
+
+
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: internal-ca-issuer
+spec:
+  ca:
+    secretName: internal-ca-secret
+
+---
+
+
+# ==========================================
+# INTERNAL PKCS12 CERTIFICATE (TOMCAT)
+# ==========================================
+
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: tomcat-backend-cert
+spec:
+  secretName: tomcat-internal-tls
+  duration: 2160h
+  renewBefore: 360h
+  issuerRef:
+    name: internal-ca-issuer
+    kind: Issuer
+  dnsNames:
+    - backend-app-service
+    - backend-app-service.default.svc.cluster.local
+  keystores:
+    pkcs12:
+      create: true
+      passwordSecretRef:
+        name: tomcat-keystore-password
+        key: password
+EOF
+
+
+
+# ==========================================
+# STEP 4: WAIT FOR INTERNAL CERTIFICATES
+# ==========================================
+
+kubectl wait --for=condition=Ready certificate/internal-root-ca --timeout=60s
+kubectl wait --for=condition=Ready certificate/tomcat-backend-cert --timeout=60s
+echo "File 1 complete! Proceed to File 2."
+
+
+
+
+
+
+
+
+# ==========================================
+#  PVC SECTION (Unquoted EOF for ${RWX_SC} variable expansion)
+# ==========================================
+kubectl apply -f - << EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nginx-shared-pvc
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ${RWX_SC}
+  resources:
+    requests:
+      storage: 5Gi
+EOF
+
+
+
+
+
+
+
+
+
+# echo "FILE 2: 02-tomcat-backend.yaml"
+
+
+kubectl apply -f - << 'EOF'
+
+#(Deploys Tomcat's server.xml, internal ClusterIP Service, and custom .war Deployment.) yaml
+# ==========================================
+# TOMCAT SERVER.XML CONFIGMAP
+# ==========================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tomcat-server-config
+data:
+  server.xml: |
+    <?xml version="1.0" encoding="UTF-8"?>
+    <Server port="8005" shutdown="SHUTDOWN">
+      <Service name="Catalina">
+        <Connector port="8443" protocol="org.apache.coyote.http11.Http11NioProtocol"
+                   maxThreads="150" SSLEnabled="true" scheme="https" secure="true">
+          <SSLHostConfig protocols="TLSv1.2+TLSv1.3">
+            <Certificate certificateKeystoreFile="/usr/local/tomcat/conf/ssl/keystore.p12"
+                         certificateKeystorePassword="${KEYSTORE_PASSWORD}"
+                         certificateKeystoreType="PKCS12" />
+          </SSLHostConfig>
+        </Connector>
+        <Engine name="Catalina" defaultHost="localhost">
+          <Host name="localhost" appBase="webapps" unpackWARs="true" autoDeploy="false">
+            <Valve className="org.apache.catalina.valves.RemoteIpValve"
+                   internalProxies="10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}"
+                   remoteIpHeader="X-Forwarded-For"
+                   protocolHeader="X-Forwarded-Proto"
+                   protocolHeaderHttpsValue="https" />
+          </Host>
+        </Engine>
+      </Service>
+    </Server>
+
+---
+# ==========================================
+# TOMCAT INTERNAL SERVICE (CLUSTERIP)
+# ==========================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-app-service
+spec:
+  type: ClusterIP
+  selector:
+    app: tomcat-backend
+  ports:
+    - port: 8443
+      targetPort: 8443
+
+---
+# ==========================================
+# TOMCAT BACKEND DEPLOYMENT
+# ==========================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tomcat-backend-cluster
+  annotations:
+    reloader.stakater.com/auto: "true"
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: tomcat-backend
+  template:
+    metadata:
+      labels:
+        app: tomcat-backend
+    spec:
+      containers:
+        - name: tomcat
+          image: ://your-registry.com
+          ports:
+            - containerPort: 8443
+          env:
+            - name: KEYSTORE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: tomcat-keystore-password
+                  key: password
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 40
+            periodSeconds: 20
+          volumeMounts:
+            - name: tomcat-ssl-volume
+              mountPath: /usr/local/tomcat/conf/ssl
+              readOnly: true
+            - name: tomcat-config-volume
+              mountPath: /usr/local/tomcat/conf/server.xml
+              subPath: server.xml
+      volumes:
+        - name: tomcat-ssl-volume
+          secret:
+            secretName: tomcat-internal-tls
+        - name: tomcat-config-volume
+          configMap:
+            name: tomcat-server-config
+
+---
+
+# "FILE 3: 03-nginx-proxy.yaml"
+
+#(Deploys Nginx reverse proxy, shared PVC, HPA, PDB, and zero-trust NetworkPolicy.)yaml
+# ==========================================
+# NGINX REVERSE PROXY CONFIGMAP
+# ==========================================
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-proxy-config
+data:
+  default.conf: |
+    server {
+      listen 8081;
+      location /healthz {
+        access_log off;
+        return 200 'ok';
+      }
+    }
+    server {
+      listen 80;
+      return 301 https://$host$request_uri;
+    }
+    server {
+      listen 443 ssl;
+      ssl_certificate     /etc/nginx/ssl/tls.crt;
+      ssl_certificate_key /etc/nginx/ssl/tls.key;
+      ssl_protocols       TLSv1.2 TLSv1.3;
+      location / {
+        resolver kube-dns.kube-system.svc.cluster.local valid=10s;
+        set $backend "https://backend-app-service:8443";
+        proxy_pass $backend;
+        proxy_ssl_server_name on;
+        proxy_ssl_name backend-app-service.default.svc.cluster.local;
+        proxy_ssl_trusted_certificate /etc/nginx/internal-ca/ca.crt;
+        proxy_ssl_verify on;
+        proxy_ssl_verify_depth 2;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+      }
+    }
+
+
+
+
+
+---
+
+
+# ==========================================
+# NGINX REVERSE PROXY DEPLOYMENT
+# ==========================================
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-proxy-cluster
+  annotations:
+    reloader.stakater.com/auto: "true"
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values: ["web"]
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+            - containerPort: 443
+            - containerPort: 8081
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "nginx -s quit; sleep 5"]
+          volumeMounts:
+            - name: shared-storage
+              mountPath: /usr/share/nginx/html
+            - name: proxy-config-volume
+              mountPath: /etc/nginx/conf.d
+            - name: tls-certs-volume
+              mountPath: /etc/nginx/ssl
+              readOnly: true
+            - name: internal-ca-volume
+              mountPath: /etc/nginx/internal-ca
+              readOnly: true
+      volumes:
+        - name: shared-storage
+          persistentVolumeClaim:
+            claimName: nginx-shared-pvc
+        - name: proxy-config-volume
+          configMap:
+            name: nginx-proxy-config
+        - name: tls-certs-volume
+          secret:
+            secretName: nginx-tls-secret
+        - name: internal-ca-volume
+          secret:
+            secretName: internal-ca-secret
+
+---
+
+# ==========================================
+# HORIZONTAL POD AUTOSCALER (HPA)
+# ==========================================
+
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: nginx-proxy-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: nginx-proxy-cluster
+  minReplicas: 3
+  maxReplicas: 12
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+
+---
+# ==========================================
+# POD DISRUPTION BUDGET (PDB)
+# ==========================================
+
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: nginx-proxy-pdb
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: web
+
+---
+# ==========================================
+# NETWORK POLICY (ZERO-TRUST FIREWALL)
+# ==========================================
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-only-nginx-to-tomcat
+spec:
+  podSelector:
+    matchLabels:
+      app: tomcat-backend
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: web
+      ports:
+        - protocol: TCP
+          port: 8443
+
+
+---
+
+
+EOF
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# This updated script fixes the Let's Encrypt http01 ordering issue by creating nginx-proxy-service before requesting the public certificate, installs Stakater Reloader, waits for your internal CA and Tomcat .p12 keystore to issue, and then deploys the full Nginx, Tomcat, HPA, PDB, and NetworkPolicy stack.
+# Save this as deploy-stack.sh, update admin@yourdomain.com, yourdomain.com, and nfs-client to match your environment, make it executable (chmod +x deploy-stack.sh), and run ./deploy-stack.sh:
+
+
+
+
+
+# bash
+# #!/usr/bin/env bash
+# set -euo pipefail
+
+# echo "Step 1: Installing Stakater Reloader controller..."
+# kubectl apply -f https://raw.githubusercontent.com/stakater/Reloader/master/deployments/kubernetes/reloader.yaml
+
+# echo "Step 2: Creating Tomcat keystore password Secret..."
+# kubectl create secret generic tomcat-keystore-password \
+#   --from-literal=password='ChangeMeToAStrongPassword!' \
+#   --dry-run=client -o yaml | kubectl apply -f -
+
+# echo "Step 3: Creating LoadBalancer Service first (required for Let's Encrypt HTTP-01 challenge)..."
+# kubectl apply -f - << 'EOF'
+# apiVersion: v1
+# kind: Service
+# metadata:
+#   name: nginx-proxy-service
+# spec:
+#   type: LoadBalancer
+#   externalTrafficPolicy: Local
+#   selector:
+#     app: web
+#   ports:
+#     - name: http
+#       protocol: TCP
+#       port: 80
+#       targetPort: 80
+#     - name: https
+#       protocol: TCP
+#       port: 443
+#       targetPort: 443
+# EOF
+
+# echo "Step 4: Applying cert-manager Issuers & Certificates..."
+# kubectl apply -f - << 'EOF'
+# apiVersion: cert-manager.io/v1
+# kind: ClusterIssuer
+# metadata:
+#   name: letsencrypt-prod
+# spec:
+#   acme:
+#     server: https://letsencrypt.org
+#     email: admin@yourdomain.com
+#     privateKeySecretRef:
+#       name: letsencrypt-prod-account-key
+#     solvers:
+#       - http01:
+#           ingress:
+#             class: nginx
+# ---
+# apiVersion: cert-manager.io/v1
+# kind: Certificate
+# metadata:
+#   name: nginx-public-cert
+# spec:
+#   secretName: nginx-tls-secret
+#   issuerRef:
+#     name: letsencrypt-prod
+#     kind: ClusterIssuer
+#   dnsNames:
+#     - yourdomain.com
+#     - ://yourdomain.com
+# ---
+# apiVersion: cert-manager.io/v1
+# kind: Issuer
+# metadata:
+#   name: selfsigned-bootstrap
+# spec:
+#   selfSigned: {}
+# ---
+# apiVersion: cert-manager.io/v1
+# kind: Certificate
+# metadata:
+#   name: internal-root-ca
+# spec:
+#   isCA: true
+#   commonName: internal-cluster-ca
+#   secretName: internal-ca-secret
+#   privateKey:
+#     algorithm: ECDSA
+#     size: 256
+#   issuerRef:
+#     name: selfsigned-bootstrap
+#     kind: Issuer
+# ---
+# apiVersion: cert-manager.io/v1
+# kind: Issuer
+# metadata:
+#   name: internal-ca-issuer
+# spec:
+#   ca:
+#     secretName: internal-ca-secret
+# ---
+# apiVersion: cert-manager.io/v1
+# kind: Certificate
+# metadata:
+#   name: tomcat-backend-cert
+# spec:
+#   secretName: tomcat-internal-tls
+#   duration: 2160h
+#   renewBefore: 360h
+#   issuerRef:
+#     name: internal-ca-issuer
+#     kind: Issuer
+#   dnsNames:
+#     - backend-app-service
+#     - backend-app-service.default.svc.cluster.local
+#   keystores:
+#     pkcs12:
+#       create: true
+#       passwordSecretRef:
+#         name: tomcat-keystore-password
+#         key: password
+# EOF
+
+# echo "Step 5: Waiting for internal Root CA & Tomcat PKCS12 certificate to issue..."
+# kubectl wait --for=condition=Ready certificate/internal-root-ca --timeout=60s
+# kubectl wait --for=condition=Ready certificate/tomcat-backend-cert --timeout=60s
+
+# echo "Step 6: Deploying Tomcat Backend, Nginx Reverse Proxy Stack & NetworkPolicy..."
+# kubectl apply -f - << 'EOF'
+# # ==========================================
+# # TOMCAT BACKEND STACK
+# # ==========================================
+# apiVersion: v1
+# kind: ConfigMap
+# metadata:
+#   name: tomcat-server-config
+# data:
+#   server.xml: |
+#     <?xml version="1.0" encoding="UTF-8"?>
+#     <Server port="8005" shutdown="SHUTDOWN">
+#       <Service name="Catalina">
+#         <Connector port="8443"
+#                    protocol="org.apache.coyote.http11.Http11NioProtocol"
+#                    maxThreads="150"
+#                    SSLEnabled="true"
+#                    scheme="https"
+#                    secure="true">
+#           <SSLHostConfig protocols="TLSv1.2+TLSv1.3">
+#             <Certificate certificateKeystoreFile="/usr/local/tomcat/conf/ssl/keystore.p12"
+#                          certificateKeystorePassword="${KEYSTORE_PASSWORD}"
+#                          certificateKeystoreType="PKCS12" />
+#           </SSLHostConfig>
+#         </Connector>
+#         <Engine name="Catalina" defaultHost="localhost">
+#           <Host name="localhost" appBase="webapps" unpackWARs="true" autoDeploy="false">
+#             <Valve className="org.apache.catalina.valves.RemoteIpValve"
+#                    internalProxies="10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}"
+#                    remoteIpHeader="X-Forwarded-For"
+#                    protocolHeader="X-Forwarded-Proto"
+#                    protocolHeaderHttpsValue="https" />
+#           </Host>
+#         </Engine>
+#       </Service>
+#     </Server>
+# ---
+# apiVersion: v1
+# kind: Service
+# metadata:
+#   name: backend-app-service
+# spec:
+#   type: ClusterIP
+#   selector:
+#     app: tomcat-backend
+#   ports:
+#     - name: https
+#       protocol: TCP
+#       port: 8443
+#       targetPort: 8443
+# ---
+# apiVersion: apps/v1
+# kind: Deployment
+# metadata:
+#   name: tomcat-backend-cluster
+#   annotations:
+#     reloader.stakater.com/auto: "true"
+# spec:
+#   replicas: 3
+#   strategy:
+#     type: RollingUpdate
+#     rollingUpdate:
+#       maxSurge: 1
+#       maxUnavailable: 0
+#   selector:
+#     matchLabels:
+#       app: tomcat-backend
+#   template:
+#     metadata:
+#       labels:
+#         app: tomcat-backend
+#     spec:
+#       containers:
+#         - name: tomcat
+#           image: tomcat:10.1-jdk21
+#           ports:
+#             - containerPort: 8443
+#           env:
+#             - name: KEYSTORE_PASSWORD
+#               valueFrom:
+#                 secretKeyRef:
+#                   name: tomcat-keystore-password
+#                   key: password
+#           resources:
+#             requests:
+#               cpu: "500m"
+#               memory: "512Mi"
+#             limits:
+#               cpu: "1000m"
+#               memory: "1Gi"
+#           readinessProbe:
+#             tcpSocket:
+#               port: 8443
+#             initialDelaySeconds: 15
+#             periodSeconds: 10
+#           livenessProbe:
+#             tcpSocket:
+#               port: 8443
+#             initialDelaySeconds: 30
+#             periodSeconds: 20
+#           volumeMounts:
+#             - name: tomcat-ssl-volume
+#               mountPath: /usr/local/tomcat/conf/ssl
+#               readOnly: true
+#             - name: tomcat-config-volume
+#               mountPath: /usr/local/tomcat/conf/server.xml
+#               subPath: server.xml
+#       volumes:
+#         - name: tomcat-ssl-volume
+#           secret:
+#             secretName: tomcat-internal-tls
+#         - name: tomcat-config-volume
+#           configMap:
+#             name: tomcat-server-config
+
+# ---
+# # ==========================================
+# # NGINX REVERSE PROXY STACK
+# # ==========================================
+# apiVersion: v1
+# kind: ConfigMap
+# metadata:
+#   name: nginx-proxy-config
+# data:
+#   default.conf: |
+#     server {
+#       listen 8081;
+#       location /healthz {
+#         access_log off;
+#         add_header Content-Type text/plain;
+#         return 200 'ok';
+#       }
+#     }
+
+#     server {
+#       listen 80;
+#       return 301 https://$host$request_uri;
+#     }
+
+#     server {
+#       listen 443 ssl;
+#       ssl_certificate     /etc/nginx/ssl/tls.crt;
+#       ssl_certificate_key /etc/nginx/ssl/tls.key;
+#       ssl_protocols       TLSv1.2 TLSv1.3;
+
+#       location / {
+#         resolver kube-dns.kube-system.svc.cluster.local valid=10s;
+#         set $backend "https://backend-app-service:8443";
+#         proxy_pass $backend;
+
+#         proxy_ssl_server_name on;
+#         proxy_ssl_name backend-app-service.default.svc.cluster.local;
+#         proxy_ssl_protocols TLSv1.2 TLSv1.3;
+#         proxy_ssl_trusted_certificate /etc/nginx/internal-ca/ca.crt;
+#         proxy_ssl_verify on;
+#         proxy_ssl_verify_depth 2;
+
+#         proxy_set_header Host $host;
+#         proxy_set_header X-Real-IP $remote_addr;
+#         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#         proxy_set_header X-Forwarded-Proto $scheme;
+#       }
+#     }
+# ---
+# apiVersion: v1
+# kind: PersistentVolumeClaim
+# metadata:
+#   name: nginx-shared-pvc
+# spec:
+#   accessModes:
+#     - ReadWriteMany
+#   storageClassName: nfs-client
+#   resources:
+#     requests:
+#       storage: 5Gi
+# ---
+# apiVersion: apps/v1
+# kind: Deployment
+# metadata:
+#   name: nginx-proxy-cluster
+#   annotations:
+#     reloader.stakater.com/auto: "true"
+# spec:
+#   strategy:
+#     type: RollingUpdate
+#     rollingUpdate:
+#       maxSurge: 1
+#       maxUnavailable: 0
+#   selector:
+#     matchLabels:
+#       app: web
+#   template:
+#     metadata:
+#       labels:
+#         app: web
+#     spec:
+#       affinity:
+#         podAntiAffinity:
+#           preferredDuringSchedulingIgnoredDuringExecution:
+#             - weight: 100
+#               podAffinityTerm:
+#                 labelSelector:
+#                   matchExpressions:
+#                     - key: app
+#                       operator: In
+#                       values: ["web"]
+#                 topologyKey: kubernetes.io/hostname
+#       containers:
+#         - name: nginx
+#           image: nginx:1.27
+#           ports:
+#             - containerPort: 80
+#             - containerPort: 443
+#             - containerPort: 8081
+#           resources:
+#             requests:
+#               cpu: "250m"
+#               memory: "128Mi"
+#             limits:
+#               cpu: "500m"
+#               memory: "256Mi"
+#           readinessProbe:
+#             httpGet:
+#               path: /healthz
+#               port: 8081
+#             initialDelaySeconds: 5
+#             periodSeconds: 10
+#           livenessProbe:
+#             httpGet:
+#               path: /healthz
+#               port: 8081
+#             initialDelaySeconds: 15
+#             periodSeconds: 20
+#           lifecycle:
+#             preStop:
+#               exec:
+#                 command: ["/bin/sh", "-c", "nginx -s quit; sleep 5"]
+#           volumeMounts:
+#             - name: shared-storage
+#               mountPath: /usr/share/nginx/html
+#             - name: proxy-config-volume
+#               mountPath: /etc/nginx/conf.d
+#             - name: tls-certs-volume
+#               mountPath: /etc/nginx/ssl
+#               readOnly: true
+#             - name: internal-ca-volume
+#               mountPath: /etc/nginx/internal-ca
+#               readOnly: true
+#       volumes:
+#         - name: shared-storage
+#           persistentVolumeClaim:
+#             claimName: nginx-shared-pvc
+#         - name: proxy-config-volume
+#           configMap:
+#             name: nginx-proxy-config
+#         - name: tls-certs-volume
+#           secret:
+
+
+# secretName: nginx-tls-secret
+# - name: internal-ca-volume
+# secret:
+# secretName: internal-ca-secret
+
+
+# apiVersion: autoscaling/v2
+# kind: HorizontalPodAutoscaler
+# metadata:
+# name: nginx-proxy-hpa
+# spec:
+# scaleTargetRef:
+# apiVersion: apps/v1
+# kind: Deployment
+# name: nginx-proxy-cluster
+# minReplicas: 3
+# maxReplicas: 12
+# metrics:
+# - type: Resource
+# resource:
+# name: cpu
+# target:
+# type: Utilization
+# averageUtilization: 70
+
+
+# apiVersion: policy/v1
+# kind: PodDisruptionBudget
+# metadata:
+# name: nginx-proxy-pdb
+# spec:
+# maxUnavailable: 1
+# selector:
+# matchLabels:
+# app: web
+
+
+# ==========================================
+
+
+# NETWORK POLICY (Zero-Trust Firewall)
+
+
+# ==========================================
+
+# apiVersion: networking.k8s.io/v1
+# kind: NetworkPolicy
+# metadata:
+# name: allow-only-nginx-to-tomcat
+# spec:
+# podSelector:
+# matchLabels:
+# app: tomcat-backend
+# policyTypes:
+# - Ingress
+# ingress:
+# - from:
+# - podSelector:
+# matchLabels:
+# app: web
+# ports:
+# - protocol: TCP
+# port: 8443
+# EOF
+# echo "Deployment complete! Checking status of certificates, services, and pods..."
+# kubectl get certificate,svc,pods -o wide
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# #OLD! initial yaml!
+
+# # yaml
+# # ==========================================
+# # 1. CONFIGMAP (Reverse Proxy Rules)
+# # ==========================================
+# apiVersion: v1
+# kind: ConfigMap
+# metadata:
+#   name: nginx-proxy-config
+# data:
+#   default.conf: |
+#     server {
+#       listen 80;
+#       location / {
+#         proxy_pass http://backend-app-service:8080;
+#         proxy_set_header Host $host;
+#         proxy_set_header X-Real-IP $remote_addr;
+#       }
+#     }
+
+# ---
+# # ==========================================
+# # 2. PERSISTENT VOLUME CLAIM (Shared Storage)
+# # ==========================================
+# apiVersion: v1
+# kind: PersistentVolumeClaim
+# metadata:
+#   name: nginx-shared-pvc
+# spec:
+#   accessModes:
+#     - ReadWriteMany
+#   storageClassName: nfs-client       # Change this to match your cluster's RWX StorageClass
+#   resources:
+#     requests:
+#       storage: 5Gi
+
+# ---
+# # ==========================================
+# # 3. SERVICE (Load Balancer)
+# # ==========================================
+# apiVersion: v1
+# kind: Service
+# metadata:
+#   name: nginx-proxy-service
+# spec:
+#   type: LoadBalancer
+#   selector:
+#     app: web                         # Connects to the Pods created by the Deployment below
+#   ports:
+#     - name: http
+#       protocol: TCP
+#       port: 80
+#       targetPort: 80
+#     - name: https
+#       protocol: TCP
+#       port: 443
+#       targetPort: 443
+
+# ---
+# # ==========================================
+# # 4. DEPLOYMENT (The 3 Nginx Replicas)
+# # ==========================================
+# apiVersion: apps/v1
+# kind: Deployment
+# metadata:
+#   name: nginx-proxy-cluster
+# spec:
+#   replicas: 3
+#   strategy:
+#     type: RollingUpdate
+#     rollingUpdate:
+#       maxSurge: 1
+#       maxUnavailable: 0
+#   selector:
+#     matchLabels:
+#       app: web
+#   template:
+#     metadata:
+#       labels:
+#         app: web
+#     spec:
+#       affinity:
+#         podAntiAffinity:
+#           preferredDuringSchedulingIgnoredDuringExecution:
+#             - weight: 100
+#               podAffinityTerm:
+#                 labelSelector:
+#                   matchExpressions:
+#                     - key: app
+#                       operator: In
+#                       values: ["web"]
+#                 topologyKey: kubernetes.io/hostname
+#       containers:
+#         - name: nginx
+#           image: nginx:1.27
+#           ports:
+#             - containerPort: 80
+#             - containerPort: 443
+#           resources:
+#             requests:
+#               cpu: "250m"
+#               memory: "128Mi"
+#             limits:
+#               cpu: "500m"
+#               memory: "256Mi"
+#           readinessProbe:
+#             httpGet:
+#               path: /
+#               port: 80
+#             initialDelaySeconds: 5
+#             periodSeconds: 10
+#           livenessProbe:
+#             httpGet:
+#               path: /
+#               port: 80
+#             initialDelaySeconds: 15
+#             periodSeconds: 20
+#           lifecycle:
+#             preStop:
+#               exec:
+#                 command: ["/bin/sh", "-c", "nginx -s quit; sleep 5"]
+#           volumeMounts:
+#             - name: shared-storage
+#               mountPath: /usr/share/nginx/html
+#             - name: proxy-config-volume
+#               mountPath: /etc/nginx/conf.d
+#       volumes:
+#         - name: shared-storage
+#           persistentVolumeClaim:
+#             claimName: nginx-shared-pvc
+#         - name: proxy-config-volume
+#           configMap:
+#             name: nginx-proxy-config
+
+
+
+
+
+
+
+
+            
